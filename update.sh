@@ -223,6 +223,17 @@ unpin() {
 }
 
 mkdir -p data/backups
+# db_backup runs as root in the container and hands each copy to its folder's owner. The
+# watcher runs this script as the operator, so the folder is already theirs; run as root (by
+# hand, with sudo) a new data/backups would be root's, so give it to whoever owns the bundle
+# and the operator can still copy backups off the host without sudo. The folder only, never
+# recursive; the copies stay 0600. -h: data/ is the container's /data, so the name may be a
+# planted link, never followed.
+if [ "$(id -u)" -eq 0 ]; then
+  BUNDLE_OWNER=$(ls -ldn . | awk '{print $3 ":" $4}')
+  chown -h "$BUNDLE_OWNER" data/backups \
+    || echo "could not give data/backups to $BUNDLE_OWNER; the backup stays root's." >&2
+fi
 echo "== backup"
 compose exec -T portal python -m dev_tools.db_backup \
   --db /data/runtime/review_portal/review_portal.db --out /data/backups --keep 14 \

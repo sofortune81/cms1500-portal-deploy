@@ -595,7 +595,11 @@ Three exit-2 messages are worth knowing in advance, all from the compose-plugin 
 Every check below runs inside the setup wizard, and stops it on a blocker with the message and
 fix in plain English on the Ready or Install page. The same checks are also available directly:
 `install.ps1 -CheckOnly` (and the checks `update.ps1` repeats) print one line per check, then on
-any failure a message and the one fix, and exit. Nothing is written until every check passes.
+any failure a message and the one fix, and exit. Nothing is written until every check passes,
+with one exception: a real install (not `-CheckOnly`) on a host without the VC++ 2015–2022 x64
+runtime first installs the bundled one, because the Python self-test needs it. It runs only from
+a bundle folder that passes the location check, with a hash matching the bundle manifest and a
+Microsoft signature.
 
 | Exit | Check fails with | Fix |
 |---|---|---|
@@ -611,7 +615,7 @@ any failure a message and the one fix, and exit. Nothing is written until every 
 | 2 | `service-account`: `-ServiceAccount` does not resolve to an account | Create the account first, or omit the flag to use the built-in virtual account. |
 | 2 | `firewall`: Group Policy ignores local firewall rules | Ask your domain administrator for a GPO rule allowing inbound TCP 443 (and 80). |
 | 2 | `firewall`: the inbound rule for TCP 80,443 is missing (`update.ps1` only) | `New-NetFirewallRule -DisplayName 'CMS-1500 Review Portal (HTTPS proxy)' -Direction Inbound -Protocol TCP -LocalPort 80,443 -Action Allow` |
-| 2 | `vcredist`: the VC++ 2015–2022 x64 runtime is missing | `.\runtime\redist\vc_redist.x64.exe /install /quiet /norestart`, then re-run. |
+| 2 | `vcredist`: the VC++ 2015–2022 x64 runtime is missing and the bundle has no installer for it, or the bundled installer failed its location, hash or signature check or exited with an error | Install the Microsoft Visual C++ 2015-2022 x64 runtime, then run the install again. Under `-CheckOnly` a missing runtime with the bundled installer present is a `WARN`: the install adds it. |
 | 2 | `media-foundation`: `Server-Media-Foundation` is not installed (Server SKUs only) | `Install-WindowsFeature Server-Media-Foundation`, then restart and re-run. |
 | 2 | `data-root-path`: the data folder is a UNC path, a mapped drive, or too long for Windows' 260-character path limit | Choose a shorter, local `-DataRoot`. |
 | 2 | `python-selftest` / `tesseract-selftest`: the bundled interpreter or Tesseract is missing, or its self-test failed | Add the exclusion paths the antivirus check printed to your endpoint protection, unpack the zip again, and re-run. A failed Python self-test naming a `cv2` import means the `vcredist` or `media-foundation` fix above instead. |
@@ -757,7 +761,9 @@ the old version back first, and we will walk you through the rest.
 
     docker compose --env-file portal.env exec -T portal python -m dev_tools.db_backup --db /data/runtime/review_portal/review_portal.db --out /data/backups --keep 14
 
-Copy `data/backups/` to your off-host encrypted storage; it contains patient data.
+Copy `data/backups/` to your off-host encrypted storage; it contains patient data. The backups
+belong to the user who owns this folder, so you can copy them with your own account; each file
+is readable by that user alone (mode `0600`).
 
 ## Licence
 

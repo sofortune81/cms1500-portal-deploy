@@ -22,13 +22,14 @@
 # a name it has not checked; the run log is written only in .update-run/ in the bundle root,
 # which the container cannot see, and only a copy of its tail is published into data/update.
 #
-# Mutates: data/update/{status.txt,watcher.heartbeat,last-update.log,.lock}, deletes an id-less,
+# Mutates: data/update/{status.txt,watcher.heartbeat,last-update.log,.lock/{pid,child.pid,child.exit}}, deletes an id-less,
 # malformed or non-file data/update/request.txt, writes .update-run/, and (through update.sh) portal.env and the
 # running containers.
 #
 # Status exit codes: update.sh's own, or
 #   2  bad version or request id in request.txt
-#   6  watcher interrupted mid-update (signal, or a stale lock found with STATE=running)
+#   6  watcher interrupted mid-update (signal, or a stale lock found with STATE=running) and
+#      update.sh left no exit code of its own in the lock
 #
 # No `set -e`: the update replaces the portal underneath this script, and its exit code has to
 # be read and recorded whatever it is.
@@ -53,6 +54,13 @@ STATUS="status.txt"
 HEARTBEAT="watcher.heartbeat"
 LOG="last-update.log"
 LOCK_PID="$LOCK_DIR/pid"
+#: The background child running update.sh: its PID, and the exit code it writes when update.sh
+#: ends. They outlive a SIGKILLed watcher, so the next tick can tell a running update from a dead
+#: one and record the update's real result rather than the interrupted code.
+CHILD_PID="$LOCK_DIR/child.pid"
+CHILD_EXIT="$LOCK_DIR/child.exit"
+#: Written just before the fork: a watcher killed before child.pid lands may have an update running.
+CHILD_STARTING="$LOCK_DIR/child.starting"
 #: A lock is stale when the watcher PID it records is gone. With no readable PID (a tick
 #: killed between mkdir and the PID write) it is stale past this age instead.
 STALE_LOCK_MINUTES=30
@@ -120,6 +128,26 @@ status_value() {
   sed -n "s/^$1=//p" "$STATUS" 2>/dev/null | head -n 1
 }
 
+# update.sh's exit code as its child recorded it in the lock; nothing when none was recorded
+# (the child was killed first). Read as text: data/update is the container's to write.
+child_exit_code() {
+  is_plain_file "$CHILD_EXIT" || return 0
+  code=$(sed -n '1p' "$CHILD_EXIT" 2>/dev/null)
+  case "$code" in
+    ''|*[!0-9]*) return 0 ;;
+  esac
+  [ "${#code}" -le 3 ] && printf '%s\n' "$code"
+}
+
+# status.txt STATE for exit code $1.
+outcome_state() {
+  if [ "$1" -eq 0 ]; then
+    echo ok
+  else
+    echo failed
+  fi
+}
+
 # Publish the tail of run log $1 for the portal, then keep the whole of it as last-run.log.
 # The published copy is replaced, never appended to, so nothing is ever opened for writing
 # at a name the container controls. Nothing reads the published copy back.
@@ -130,8 +158,10 @@ finish_run_log() {
 }
 
 # A watcher killed mid-update left STATE=running behind; without this the portal would show
-# the update as running forever. VERSION and STARTED_AT are carried over only when they still
-# look like what this script writes. That watcher's run log is published too.
+# the update as running forever. When the update's child outlived the watcher and recorded
+# update.sh's exit code, that is the result; otherwise the run was interrupted (code 6).
+# VERSION and STARTED_AT are carried over only when they still look like what this script
+# writes. That watcher's run log is published too.
 mark_interrupted() {
   [ "$(status_value STATE)" = "running" ] || return 0
   old_version=$(status_value VERSION)
@@ -144,7 +174,10 @@ mark_interrupted() {
   esac
   old_request_id=$(status_value REQUEST_ID)
   valid_request_id "$old_request_id" || old_request_id=""
-  write_status failed "$old_version" "$INTERRUPTED_EXIT_CODE" "$old_started" "$(now)" "$old_request_id"
+  old_code=$(child_exit_code)
+  [ -n "$old_code" ] || old_code=$INTERRUPTED_EXIT_CODE
+  old_state=$(outcome_state "$old_code")
+  write_status "$old_state" "$old_version" "$old_code" "$old_started" "$(now)" "$old_request_id"
   # mktemp names only, so the listing is safe to read line by line.
   orphan_log=$(ls -t "$RUN_DIR" 2>/dev/null | grep '^run\.' | head -n 1)
   if [ -n "$orphan_log" ]; then
@@ -179,16 +212,34 @@ lock_older_than() {
   [ -n "$(find "$LOCK_DIR" -maxdepth 0 -mmin +"$1" 2>/dev/null)" ]
 }
 
-# True when the lock's recorded PID is a running update_watcher.sh. Where /proc exists it says
-# what the process is, so a PID reused by an unrelated process does not hold the lock;
-# elsewhere a live PID is the best evidence there is.
-lock_holder_alive() {
+# True when PID $1 is a running update_watcher.sh. Where /proc exists it says what the process
+# is, so a PID reused by an unrelated process does not count; elsewhere a live PID is the best
+# evidence there is. The update's child is a fork of the watcher, so its command line names
+# update_watcher.sh too (update.sh runs one level below it).
+pid_is_watcher() {
   if [ -d /proc/self ]; then
-    [ -r "/proc/$lock_pid/cmdline" ] || return 1
-    tr '\0' ' ' < "/proc/$lock_pid/cmdline" | grep -F update_watcher.sh >/dev/null
+    [ -r "/proc/$1/cmdline" ] || return 1
+    tr '\0' ' ' < "/proc/$1/cmdline" | grep -F update_watcher.sh >/dev/null
     return
   fi
-  kill -0 "$lock_pid" 2>/dev/null
+  kill -0 "$1" 2>/dev/null
+}
+
+# True when the lock's watcher, or the update child it started, is still running. A watcher
+# SIGKILLed mid-update leaves its child running update.sh; the lock stays held until the child
+# ends, so no tick starts a second update.sh beside it.
+lock_holder_alive() {
+  pid_is_watcher "$lock_pid" && return 0
+  if ! is_plain_file "$CHILD_PID"; then
+    # Killed between fork and PID write: held, unless finished, until the PID-less age limit.
+    [ -e "$CHILD_STARTING" ] && [ ! -e "$CHILD_EXIT" ] && ! lock_older_than "$STALE_LOCK_MINUTES"
+    return
+  fi
+  child_pid=$(sed -n '1p' "$CHILD_PID" 2>/dev/null) || return 1
+  case "$child_pid" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  pid_is_watcher "$child_pid"
 }
 
 # True when something sits at the lock's name that no live watcher holds. An update may
@@ -234,15 +285,30 @@ fi
 RUNNING=0
 RUN_LOG=""
 REQUEST_ID=""
+CHILD=""
 on_signal() {
+  # The update runs on in its own process: keep the lock for it, as after a SIGKILL, so no tick
+  # starts a second update.sh; the tick that reclaims the lock records the update's result.
+  if [ -n "$CHILD" ] && kill -0 "$CHILD" 2>/dev/null; then
+    trap - EXIT
+    exit 1
+  fi
   if [ "$RUNNING" -eq 1 ]; then
-    write_status failed "$VERSION" "$INTERRUPTED_EXIT_CODE" "$STARTED_AT" "$(now)" "$REQUEST_ID"
+    EXIT_CODE=$(child_exit_code)
+    [ -n "$EXIT_CODE" ] || EXIT_CODE=$INTERRUPTED_EXIT_CODE
+    STATE=$(outcome_state "$EXIT_CODE")
+    write_status "$STATE" "$VERSION" "$EXIT_CODE" "$STARTED_AT" "$(now)" "$REQUEST_ID"
     exec 3>&-
     finish_run_log "$RUN_LOG"
   fi
   exit 1
 }
-trap 'rm -f "$LOCK_PID" "$LOCK_PID".tmp.*; rmdir "$LOCK_DIR" 2>/dev/null' EXIT
+release_lock() {
+  rm -f "$LOCK_PID" "$LOCK_PID".tmp.* "$CHILD_PID" "$CHILD_PID".tmp.* "$CHILD_EXIT" "$CHILD_EXIT".tmp.* \
+    "$CHILD_STARTING" "$CHILD_STARTING".tmp.*
+  rmdir "$LOCK_DIR" 2>/dev/null
+}
+trap release_lock EXIT
 # dash skips the EXIT trap on a signal unless the signal handler exits explicitly.
 trap on_signal HUP INT TERM
 # Atomic, so a tick judging the lock never reads half a PID.
@@ -320,14 +386,18 @@ echo "== $STARTED_AT update to $VERSION requested" >&3
 # update.sh alongside this one. With an id, status.txt already says `running` with it, so that
 # tick's id check skips the request; an id-less one is removed here.
 release_request
-( cd "$BUNDLE_DIR" && exec sh ./update.sh "$VERSION" ) >&3 2>&1
-EXIT_CODE=$?
-
-if [ "$EXIT_CODE" -eq 0 ]; then
-  STATE=ok
-else
-  STATE=failed
-fi
+# In the background, so a SIGKILLed watcher cannot take the lock down with it: the child's PID
+# in the lock keeps later ticks out while it runs (lock_holder_alive), and the exit code it
+# writes into the lock gives the tick that reclaims the lock the update's real result. The cd
+# is in an inner subshell so the child.exit write still lands in data/update.
+: | write_atomic "$CHILD_STARTING"
+( ( cd "$BUNDLE_DIR" && exec sh ./update.sh "$VERSION" ); printf '%s\n' "$?" | write_atomic "$CHILD_EXIT" ) >&3 2>&1 &
+CHILD=$!
+printf '%s\n' "$CHILD" | write_atomic "$CHILD_PID"
+wait "$CHILD"
+EXIT_CODE=$(child_exit_code)
+[ -n "$EXIT_CODE" ] || EXIT_CODE=$INTERRUPTED_EXIT_CODE
+STATE=$(outcome_state "$EXIT_CODE")
 write_status "$STATE" "$VERSION" "$EXIT_CODE" "$STARTED_AT" "$(now)" "$REQUEST_ID"
 RUNNING=0
 echo "== $(now) update to $VERSION finished: $STATE (exit $EXIT_CODE)" >&3
