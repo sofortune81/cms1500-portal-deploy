@@ -755,6 +755,12 @@ version and run:
 The backup the update took first is in `data/backups/`. Talk to us before restoring one — put
 the old version back first, and we will walk you through the rest.
 
+**Going back past the release that split Boxes 1 and 3** (Docker or Windows native, including an
+update that put the old version back by itself): the old version cannot read the new Extraction
+fields lists, so it reads every box and requires only the default ones. Before processing more
+claims, open Administration → Extraction fields, set your choices again and save. After you next
+update, check there that Box 1 is still ticked Required.
+
 ## Backups
 
 `update.sh` / `update.ps1` back up before every update. For nightly backups, schedule on the host:
