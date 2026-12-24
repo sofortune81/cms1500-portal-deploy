@@ -5,7 +5,7 @@
 - A container image, `ghcr.io/sofortune81/cms1500-portal:<version>` (or a `.tar` file for hosts without registry access).
 - A licence issued to your organisation, sent as text in your onboarding email. It carries an expiry date, a maintenance date, and a seat count.
 - Registry credentials (a username and a token) in a separate email, unless you were sent a `.tar` file.
-- This folder: `README.md`, `LICENSE.md`, `docker-compose.yml`, `portal.env.template`, `install.sh`, `install.ps1`, `update.sh`, `update.ps1`, `update_watcher.sh`, `update_watcher.ps1`, `install_watcher.sh`, `install_watcher.ps1`, `Caddyfile`, `caddy-tls-internal.caddy`, `caddy-tls-public.caddy`, `caddy-tls-files.caddy`.
+- This folder: `README.md`, `LICENSE.md`, `docker-compose.yml`, `portal.env.template`, `install.sh`, `install.ps1`, `update.sh`, `update.ps1`, `update_watcher.sh`, `update_watcher.ps1`, `install_watcher.sh`, `install_watcher.ps1`.
 
 ## Requirements
 
@@ -498,8 +498,9 @@ import it:
 **Switching TLS mode or hostname later.** Edit `PORTAL_TLS_MODE` and/or `PORTAL_HOSTNAME` in
 `portal.env`, then run `docker compose --env-file portal.env up -d` — compose recreates the
 proxy with the new values. Switching to or from `none` also means setting `COMPOSE_PROFILES` to
-`tls` or empty in the same file. Do not edit `Caddyfile` or the `caddy-tls-*.caddy` files: they
-read everything from `portal.env`.
+`tls` or empty in the same file. There is no other proxy setting to
+edit: the rest is inside the proxy image, and a `Caddyfile` left in this folder by an older version
+is not read.
 
 **Renewing a `files`-mode certificate.** Replace `certs/fullchain.pem` and
 `certs/privkey.pem` with the renewed files, then run
@@ -844,5 +845,7 @@ An air-gapped or scripted site that cannot run the installer does the same steps
 ## Getting help
 
 Send us the output of `docker compose --env-file portal.env logs --tail 200 portal` and, when
-the HTTPS proxy is on, `docker compose --env-file portal.env logs --tail 200 proxy`. They contain
-no claim contents.
+the HTTPS proxy is on, `docker compose --env-file portal.env logs --tail 200 proxy`. The logs hold
+no claim fields or images. The portal log can still name a claim, and a claim is named after the
+file you uploaded. If your file names include patient names, tell us before you send it, and never
+send logs by ordinary email.
