@@ -212,7 +212,12 @@ refuses to start in this mode with a multitenant `ENTRA_TENANT_ID`.
 
 1. Unpack the archive from your onboarding email on the host and put the folder where you want
    it to live, for example `/opt/cms1500` on Linux or `C:\cms1500` on Windows. Everything below
-   runs in that folder.
+   runs in that folder. On Windows, unpack it signed in as the user who runs Docker Desktop:
+   `install.ps1` makes the folder private to that user, SYSTEM and Administrators, because it
+   will hold patient data and the portal's secrets. If another account owns the folder, that
+   account keeps access too, and the script says so. If anything in the
+   folder is still open to every user, it stops before installing anything and prints the
+   commands that fix it.
 2. Run the installer for your host OS:
 
        sh install.sh                                 # Linux
@@ -376,7 +381,7 @@ refuses to start in this mode with a multitenant `ENTRA_TENANT_ID`.
 binding step failed — do it before that person signs in. An unbound Microsoft sign-in creates a
 second, inactive account, and no active administrator is left to activate it:
 
-    docker compose --env-file portal.env exec -T portal python -m dev_tools.portal_user_admin \
+    docker compose --env-file portal.env exec -T portal python -P -m dev_tools.portal_user_admin \
       --db /data/runtime/review_portal/review_portal.db set-upn <sign-in-id> <name@your-domain>
 
 ## Windows native install
@@ -463,6 +468,26 @@ Run the task as `SYSTEM`, as above, only if the install used `-GrantSystem`; oth
 cannot read `<DataRoot>` and the task must run as a member of the local Administrators group
 instead (`-UserId '<domain>\<account>' -LogonType Password`). This backup is local only — copy
 `<DataRoot>\backups\` to your own off-host encrypted storage; nothing here ships a copy off-host.
+
+That task covers the database only. **Backups** below says what else to copy off the host and why
+the audit and retention jobs matter; on a native install, register them like this, with the same
+`$principal`:
+
+    $python = '<InstallRoot>\current\python\python.exe'
+    $db     = '"<DataRoot>\runtime\review_portal\review_portal.db"'
+    $jobs = @(
+      @('CMS-1500 portal audit check', "-m dev_tools.audit_pack --db $db --verify-only", (New-ScheduledTaskTrigger -Daily -At 2:00am)),
+      @('CMS-1500 portal audit pack', "-m dev_tools.audit_pack --db $db --out `"<DataRoot>\backups`"", (New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday -At 2:30am)),
+      @('CMS-1500 portal retention', "-m dev_tools.retention_job --db $db --execute --processed-dir `"<DataRoot>\processed_claims`" --pending-dir `"<DataRoot>\pending_claims`"", (New-ScheduledTaskTrigger -Weekly -WeeksInterval 4 -DaysOfWeek Sunday -At 3:00am))
+    )
+    foreach ($job in $jobs) {
+      $action = New-ScheduledTaskAction -Execute $python -Argument $job[1] -WorkingDirectory '<DataRoot>'
+      Register-ScheduledTask -TaskName $job[0] -Action $action -Trigger $job[2] -Principal $principal
+    }
+
+Uninstalling the portal lists these three tasks but does not remove them; delete them in Task
+Scheduler. What to copy off the host is `<DataRoot>` and `<InstallRoot>\portal.env`.
+
 **Never delete `<DataRoot>` without a backup** — it holds the licence and the patient database.
 
 ## TLS
@@ -643,7 +668,8 @@ Two settings on the same tab:
 
 - **Notify recipients** — email addresses, comma-separated (up to 10), that are emailed when a
   new version is announced and when an update succeeds, fails or is skipped. Blank sends no mail;
-  every administrator still gets the bell notice.
+  every administrator still gets the bell notice. If the portal has no mail server of its own
+  configured, the list is sent to us with the daily licence check-in, for release emails only.
 - **Auto-update** — off by default. When on, each newly announced version is applied unattended
   at **Auto-update time** (24-hour, the portal server's own clock; default 02:00). The portal
   restarts, so anyone signed in at that time is interrupted.
@@ -689,6 +715,9 @@ Windows (PowerShell), two commands:
 
 This also refreshes `update.sh` and `update.ps1`, so every later update keeps the watcher.
 
+An update replaces the portal, never the scripts in this folder. When our release notes say the
+scripts changed, run the same command once after updating.
+
 *Docker, any other host.* From this folder: `sh install_watcher.sh` (Linux) or
 `.\install_watcher.ps1` (Windows).
 
@@ -725,9 +754,30 @@ that cannot reach our licence server and so never sees an announcement.
 If we sent you `portal-<version>.tar`, leave it in this folder and run exactly the same
 command: the update loads it instead of pulling.
 
-The script backs up the database to `data/backups/`, sets the new version in `portal.env`, pulls
-the image, restarts, and waits for the health check. Downtime is under a minute. The host needs
+The script backs up the database to `data/backups/`, pulls the image, checks it, sets the new
+version in `portal.env`, restarts, and waits for the health check. Downtime is under a minute. The host needs
 no `curl`: the health check runs inside the container.
+
+When our licence server announced that version, the script compares the image it pulled with the
+fingerprint in the signed announcement. On a mismatch it changes nothing and ends with exit code
+8: contact us. "was not checked against a signed release" means there was nothing to compare: the
+host cannot reach our licence server, you installed from a `.tar` file, or the installed version is
+from before this check. The update goes ahead.
+
+On Windows, `update.ps1` also makes this folder private to you, SYSTEM and Administrators, plus the
+folder's owner if that is not you. The first update that does this checks every file, which takes
+longer the more claims you have; later updates check the main folders only. Anything still open to
+every user is printed as a warning with the command that closes it. An account that could read the folder only because every user could, such as a backup agent's, loses that
+access; give it back with
+`icacls "<this folder>" /grant "<account>:(OI)(CI)RX"`.
+
+**The account the portal runs as.** Inside the container the portal runs as the account that owns
+`data/` on the host, not as root, and at each start it takes over files in `data/` that root owns.
+The first start after updating from an older version takes longer the more claims you have. If the
+portal cannot do its work that way, usually because of a folder you mounted into the container that
+only root can use, it keeps running as root and
+`docker compose --env-file portal.env logs portal` says why on the line starting `container_start:`.
+Make that folder usable by the account that owns `data/`, then restart the portal.
 
 **Offline (`.tar`) hosts.** Put the file we send you in this folder and name it in the command.
 The version comes first:
@@ -764,13 +814,76 @@ update, check there that Box 1 is still ticked Required.
 
 ## Backups
 
-`update.sh` / `update.ps1` back up before every update. For nightly backups, schedule on the host:
+The portal schedules none of this itself. Set up these four jobs on the host (cron on Linux, Task
+Scheduler on Windows), each run from this folder, and have someone look at the results. For a
+Windows native install, the commands are at the end of **Windows native install**.
 
-    docker compose --env-file portal.env exec -T portal python -m dev_tools.db_backup --db /data/runtime/review_portal/review_portal.db --out /data/backups --keep 14
+| When | Job | Command, after `docker compose --env-file portal.env exec -T portal` |
+|---|---|---|
+| Nightly | Database backup | `python -P -m dev_tools.db_backup --db /data/runtime/review_portal/review_portal.db --out /data/backups --keep 14` |
+| Nightly | Audit trail check | `python -P -m dev_tools.audit_pack --db /data/runtime/review_portal/review_portal.db --verify-only` |
+| Weekly | Audit pack | `python -P -m dev_tools.audit_pack --db /data/runtime/review_portal/review_portal.db --out /data/backups` |
+| Monthly | Retention | `python -P -m dev_tools.retention_job --db /data/runtime/review_portal/review_portal.db --execute` |
 
-Copy `data/backups/` to your off-host encrypted storage; it contains patient data. The backups
-belong to the user who owns this folder, so you can copy them with your own account; each file
-is readable by that user alone (mode `0600`).
+For example, the nightly backup in a Linux crontab:
+
+    30 1 * * * cd /opt/cms1500 && docker compose --env-file portal.env exec -T portal python -P -m dev_tools.db_backup --db /data/runtime/review_portal/review_portal.db --out /data/backups --keep 14
+
+A job that ends with a non-zero exit code needs a person. Exit 2 from the audit trail check means
+the trail was altered or could not be read: contact us before the next update.
+
+**Copy these off the host, to encrypted storage you control, every night after the backup.** They
+contain patient data and the portal's secrets, and nothing here ships a copy for you:
+
+- **The whole `data/` folder**, not only `data/backups/`. The database backup holds no claim files:
+  the PDFs, page images and extracted fields are in `data/processed_claims/` and
+  `data/pending_claims/`, and a restored database without them opens claims that have nothing in
+  them. To restore, use the newest file in `data/backups/`, never the copied
+  `data/runtime/review_portal/review_portal.db`, which was in use while it was copied.
+- **`portal.env`**. Without its `PORTAL_SECRET_KEY`, a restored portal cannot read its stored AWS
+  key and network-folder passwords.
+
+`data/backups/` belongs to the user who owns `data/`, so you can copy it with your own account;
+each file is readable by that user alone (mode `0600`). If your account is refused another file in
+`data/`, copy with `sudo`. The folder after `--out` must be a real folder, not a link to one.
+
+**Keep every weekly audit pack for six years, off this host.** The pack
+(`auditor-pack-….zip`) is a copy of the audit trail that nobody with access to this host can
+change afterwards. It names claims and users, so store it like the backups. `--keep 14` deletes old
+database backups only, never packs: remove a pack from `data/backups/` once it is safely off the
+host.
+
+**What the retention job removes.** It follows these settings on the Administration screen:
+
+- **Field-change retention** (30 days unless you change it): the old and new values of each
+  corrected field. Who changed which field, and when, stays.
+- **Default retention** (365 days): the raw text read from each claim page, drafted rejection
+  emails, and bell notices.
+- **Delete finished claims** (off until you turn it on): the files, export packages and patient
+  values of claims exported or rejected longer ago than **Finished claim retention (days)** (2555
+  days, never less than 365). The claim's row, its decisions and its history stay. Claims still in
+  work, and approved claims never exported, are never deleted.
+
+It never deletes the audit trail, and removed values and files cannot be brought back except from a
+backup. "vacuum skipped" is normal while the portal is running. Off-host copies, old database
+backups and files in the watched folder's `_processed/` stay until you delete them under your own
+policy.
+
+Before you turn on **Delete finished claims**, contact us, set the days to your state's and payers'
+record-keeping rule, and check that the host's clock is right: a clock that is years ahead makes
+claims look old enough to delete. Then run the job once without `--execute`. That run changes
+nothing: the `finished claims:` line says how many claims would go, and it lists every claim the
+job would leave alone.
+
+| Listed as | Meaning | Do |
+|---|---|---|
+| `held:` | the claim's folder is not where the database says, or records another decision | nothing is deleted; put the folder right, or contact us |
+| `recorded elsewhere:` | the claims were stored under another folder than the one the job looked in | run the job against the folder the portal uses |
+| `disputed:` | an earlier run on another copy of the database marked these files | contact us |
+| `missing:` | the claim's files are nowhere | check that every disk and folder is connected, then contact us |
+
+The job ends with exit code 1 when it kept something it could not safely delete. Never empty
+`data/processed_claims/_retention/` yourself: it can hold files of a claim that was kept.
 
 ## Licence
 
@@ -779,7 +892,7 @@ The Administration screen shows who the portal is licensed to, the expiry date, 
 - Expiry: a banner appears when the licence has expired. You have 30 days of normal use to install a renewal. After that the portal refuses claim work until a renewed `portal.lic` is uploaded on the Administration screen, or copied over `data/portal.lic` and the container restarted.
 - Seats: the number of active user accounts. Deactivate an account to free a seat. Some licences have no seat cap; the Administration screen then reads "unlimited seats".
 - Maintenance date: versions released after it will not start. Renew maintenance to receive updates.
-- Check-in: once a day the portal sends its licence id, an anonymous install id, its version number, and which licence terms version was accepted to our licence server. No claim data or user data is ever sent. If the server is unreachable the portal keeps working. Answering `n` at the check-in prompt, or emptying `LICENSE_SERVER_URL` in `portal.env`, switches it off.
+- Check-in: once a day the portal sends its licence id, an anonymous install id, its version number, and which licence terms version was accepted to our licence server. If you filled in **Notify recipients** and the portal does not send email through your own mail server, it also sends those email addresses, which we use only to email you about releases; leave the list blank to send none. No patient information, claim data or any other user details are ever sent. If the server is unreachable the portal keeps working. Answering `n` at the check-in prompt, or emptying `LICENSE_SERVER_URL` in `portal.env`, switches it off.
 - `LICENSE_MODE` stays unset in a customer installation: the portal must always run licensed. (`off` exists for developer machines only and is not a supported customer configuration.)
 - Terms: `LICENSE.md` in this folder is the licence terms text. The first administrator to sign in accepts them once; a release that changes the terms (a new `Version` line in `LICENSE.md`) asks an administrator to accept again before anyone can use the portal.
 
@@ -831,13 +944,13 @@ An air-gapped or scripted site that cannot run the installer does the same steps
    run — import it on each client as in **TLS** above.
 8. Create the first administrator and keep the activation token it prints:
 
-       docker compose --env-file portal.env exec -T portal python -m dev_tools.portal_user_admin \
+       docker compose --env-file portal.env exec -T portal python -P -m dev_tools.portal_user_admin \
          --db /data/runtime/review_portal/review_portal.db create <id> "<Name>" --role admin
 
    With `AUTH_MODE=entra`, ignore that token and run this second command as well, before that
    person signs in:
 
-       docker compose --env-file portal.env exec -T portal python -m dev_tools.portal_user_admin \
+       docker compose --env-file portal.env exec -T portal python -P -m dev_tools.portal_user_admin \
          --db /data/runtime/review_portal/review_portal.db set-upn <id> <name@your-domain>
 
 9. Sign in at `https://<hostname>/app` as in **First install**, step 10.

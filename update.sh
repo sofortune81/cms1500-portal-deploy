@@ -4,6 +4,9 @@
 #        sh update.sh 1.2.3                           (also rewrites PORTAL_VERSION)
 #        sh update.sh 1.2.3 --tarball portal-1.2.3.tar (air-gapped: load, never pull)
 #   portal-<version>.tar in this folder is used automatically when you name that version.
+#        sh update.sh 1.2.3 --refuse-older            (what the update watcher runs)
+# Exit codes of its own: 2 refused before any change; 7 --refuse-older and the version is older
+# than the installed one; 8 the pulled image is not the one our licence server signed.
 set -eu
 cd "$(dirname "$0")"
 
@@ -75,7 +78,7 @@ compose_plugin_dir() {
 # as the compose healthcheck -- so the host needs no curl or wget. 30 tries, 2s apart.
 wait_for_health() {
   health_try=0
-  until compose exec -T portal python -c \
+  until compose exec -T portal python -P -c \
       "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')" \
       >/dev/null 2>&1; do
     health_try=$((health_try+1))
@@ -118,7 +121,7 @@ fi
 # there fails AFTER the backup has run and leaves the operator mid-update with no way forward.
 NEW_VERSION=""
 TARBALL=""
-ENV_BEFORE_PIN=""
+REFUSE_OLDER=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --tarball)
@@ -129,9 +132,13 @@ while [ "$#" -gt 0 ]; do
       TARBALL="$2"
       shift 2
       ;;
+    --refuse-older)
+      REFUSE_OLDER="--refuse-older"
+      shift
+      ;;
     -*)
       echo "unknown option: $1" >&2
-      echo "usage: sh update.sh [<version>] [--tarball <file>]" >&2
+      echo "usage: sh update.sh [<version>] [--tarball <file>] [--refuse-older]" >&2
       exit 2
       ;;
     *)
@@ -160,11 +167,41 @@ fi
 # pasted AWS secret or Entra id containing a space, a backtick or $(...) would run as the
 # operator at update time. Same `sed -n` form install.sh uses on the template. These are for
 # the messages below only -- Compose reads the file itself through --env-file.
-# INSTALLED_VERSION is read BEFORE the version pin below rewrites it, because the compose
-# hint must name an image this host actually has. Everything that can refuse runs first, so a
-# refusal leaves portal.env byte-for-byte as it was and there is nothing to undo.
+# Everything that can refuse runs before portal.env is written, so a refusal leaves it
+# byte-for-byte as it was and there is nothing to undo.
 PORTAL_IMAGE=$(sed -n 's/^PORTAL_IMAGE=//p' portal.env)
-INSTALLED_VERSION=$(sed -n 's/^PORTAL_VERSION=//p' portal.env)
+PINNED_VERSION=$(sed -n 's/^PORTAL_VERSION=//p' portal.env)
+
+#: container_name in docker-compose.yml.
+PORTAL_CONTAINER=cms1500-portal
+# The version in the name of the image that container was made from; nothing when there is no
+# container or its image has no version in its name.
+container_version() {
+  container_ref=$(docker inspect --type container --format '{{.Config.Image}}' "$PORTAL_CONTAINER" 2>/dev/null) \
+    || return 0
+  case "$container_ref" in
+    *@*) return 0 ;;   # started by digest
+    *:*) ;;
+    *) return 0 ;;
+  esac
+  case "${container_ref##*:}" in
+    *[!0-9A-Za-z._-]*) ;;   # a registry port, not a tag
+    *) printf '%s\n' "${container_ref##*:}" ;;
+  esac
+}
+
+# The installed version is the one the portal's container was made from, running or stopped:
+# after a failed restart portal.env already names the next one. portal.env answers only when there
+# is no container. The image is taken by its id, which nothing can re-point, unlike a tag.
+INSTALLED_IMAGE="${PORTAL_IMAGE}:${PINNED_VERSION}"
+INSTALLED_VERSION=""
+CONTAINER_IMAGE=$(docker inspect --type container --format '{{.Image}}' "$PORTAL_CONTAINER" 2>/dev/null) \
+  || CONTAINER_IMAGE=""
+if [ -n "$CONTAINER_IMAGE" ]; then
+  INSTALLED_IMAGE="$CONTAINER_IMAGE"
+  INSTALLED_VERSION=$(container_version)
+fi
+[ -n "$INSTALLED_VERSION" ] || INSTALLED_VERSION="$PINNED_VERSION"
 
 # An update never installs anything: install.sh provisions the plugin, and a host that lost
 # it since then gets the exact commands back rather than a surprise write.
@@ -192,12 +229,85 @@ if [ -n "$NEW_VERSION" ]; then
     echo "portal.env has no PORTAL_VERSION= line; cannot pin version $NEW_VERSION." >&2
     exit 2
   fi
-  # A copy of the unpinned file, so a failure before the restart can put it back (unpin below).
-  cp -p portal.env portal.env.pre-update
-  ENV_BEFORE_PIN=portal.env.pre-update
-  sed -i.bak "s/^PORTAL_VERSION=.*/PORTAL_VERSION=$NEW_VERSION/" portal.env && rm -f portal.env.bak
 fi
-PORTAL_VERSION=$(sed -n 's/^PORTAL_VERSION=//p' portal.env)
+
+# Prints "older" when version $1 is older than $2, else "not older". The order of
+# review_portal/update_announcement.py::version_key, which a test holds it to: the dotted core by
+# number, then a pre-release below its release, then its label and number. Numbers are compared as
+# digits, by length first, because awk's own lose precision.
+version_order() {
+  printf '%s\n%s\n' "$1" "$2" | LC_ALL=C awk '
+    function digits(s) { sub(/[^0-9].*/, "", s); sub(/^0+/, "", s); return s }
+    # The added letter makes awk compare as text.
+    function text_order(x, y) { x = "n" x; y = "n" y; return x < y ? -1 : (x > y ? 1 : 0) }
+    function order(x, y) {
+      if (length(x) != length(y)) return length(x) < length(y) ? -1 : 1
+      return text_order(x, y)
+    }
+    {
+      dash = index($0, "-")
+      core[NR] = dash ? substr($0, 1, dash - 1) : $0
+      release[NR] = dash ? 0 : 1
+      rest = dash ? substr($0, dash + 1) : ""
+      label[NR] = rest
+      sub(/[0-9].*/, "", label[NR])
+      number[NR] = digits(substr(rest, length(label[NR]) + 1))
+      label[NR] = tolower(label[NR])
+    }
+    END {
+      n = split(core[1], a, "[.]"); m = split(core[2], b, "[.]")
+      for (i = 1; i <= n || i <= m; i++) {
+        result = order(digits(a[i]), digits(b[i]))
+        if (result) break
+      }
+      if (!result) result = release[1] - release[2]
+      if (!result) result = text_order(label[1], label[2])
+      if (!result) result = order(number[1], number[2])
+      print result < 0 ? "older" : "not older"
+    }'
+}
+
+# What our licence server signed for this version: the image's digest, compared after the pull.
+# The host has no Python, so the image already installed does the checking, in a throwaway
+# container with no network and data/ read-only: a compromised portal can write data/, not that
+# image. -P and -w /app because it can also plant modules in data/, the image's working folder,
+# which plain `python -m` imports first. Mounting the folder rather than the files keeps a link
+# planted in it inside the container.
+# 0 prints the digest, 4 is nothing announced or an offline host, 7 the older-version refusal.
+TARGET_VERSION="${NEW_VERSION:-$PINNED_VERSION}"
+IMAGE_REF="${PORTAL_IMAGE}:${TARGET_VERSION}"
+SIGNED_DIGEST=""
+VERIFY_STATUS=1
+if [ -d data ]; then
+  VERIFY_STATUS=0
+  # shellcheck disable=SC2086 # REFUSE_OLDER is empty or the one fixed flag
+  VERIFIED=$(docker run --rm --pull never --network none -v "$PWD/data:/data:ro" -w /app --entrypoint python \
+    "$INSTALLED_IMAGE" -P -m review_portal.image_verify \
+    --version "$TARGET_VERSION" --installed "$INSTALLED_VERSION" $REFUSE_OLDER) || VERIFY_STATUS=$?
+fi
+case "$VERIFY_STATUS" in
+  0) SIGNED_DIGEST=$(printf '%s\n' "$VERIFIED" | sed -n 's/^DIGEST=//p') ;;
+  4|7) ;;
+  125|126|127)
+    # docker's own codes: the check never started, so nothing says this version may go on.
+    if [ -n "$REFUSE_OLDER" ]; then
+      echo "could not start the installed image $INSTALLED_IMAGE to check version $TARGET_VERSION; nothing was changed." >&2
+      echo "  Once docker can run it, ask again, or run by hand:  sh update.sh $TARGET_VERSION" >&2
+      exit 2
+    fi
+    ;;
+  *)
+    # An installed image from before the check. It still updates, unchecked and saying so, but
+    # which version is older needs no image to answer.
+    if [ -n "$REFUSE_OLDER" ] && [ "$(version_order "$TARGET_VERSION" "$INSTALLED_VERSION")" != "not older" ]; then
+      VERIFY_STATUS=7
+    fi
+    ;;
+esac
+if [ "$VERIFY_STATUS" -eq 7 ]; then
+  echo "refusing to install $TARGET_VERSION over $INSTALLED_VERSION; to go back, see README.md, 'Rollback'." >&2
+  exit 7
+fi
 
 # Compose substitutes ${PORTAL_IMAGE}:${PORTAL_VERSION} in docker-compose.yml from the process
 # environment, a file literally named `.env`, or --env-file, and from nothing else. The
@@ -209,18 +319,6 @@ compose() {
 }
 #: What to tell an operator to type; keep in step with `compose` above.
 COMPOSE_CMD="docker compose --env-file portal.env"
-
-# Backup, load and pull run after the pin and can fail with the old version still running.
-# Left pinned, portal.env would name an image this host may not have: every later
-# `compose up` fails, or on a connected host silently applies the failed version once it is
-# published, and the portal refuses the running version as "not newer". So a failure there
-# puts the unpinned file back before exiting with the step's own code.
-unpin() {
-  if [ -n "$ENV_BEFORE_PIN" ]; then
-    mv -f "$ENV_BEFORE_PIN" portal.env
-    echo "portal.env restored: PORTAL_VERSION=$INSTALLED_VERSION, the version still running." >&2
-  fi
-}
 
 mkdir -p data/backups
 # db_backup runs as root in the container and hands each copy to its folder's owner. The
@@ -235,24 +333,69 @@ if [ "$(id -u)" -eq 0 ]; then
     || echo "could not give data/backups to $BUNDLE_OWNER; the backup stays root's." >&2
 fi
 echo "== backup"
-compose exec -T portal python -m dev_tools.db_backup \
-  --db /data/runtime/review_portal/review_portal.db --out /data/backups --keep 14 \
-  || { rc=$?; unpin; exit $rc; }
+compose exec -T portal python -P -m dev_tools.db_backup \
+  --db /data/runtime/review_portal/review_portal.db --out /data/backups --keep 14
 
+# portal.env still names the installed version here, and does until the image is on this host and
+# has passed: whatever stops the run before that (a failed step, a stalled backup, a reboot) leaves
+# no unchecked version for a later `compose up` or update to start from.
 if [ -n "$TARBALL" ]; then
   echo "== load $TARBALL"
-  docker load -i "$TARBALL" || { rc=$?; unpin; exit $rc; }
+  docker load -i "$TARBALL"
 else
-  echo "== pull ${PORTAL_IMAGE}:${PORTAL_VERSION}"
-  compose pull || { rc=$?; unpin; exit $rc; }
+  echo "== pull $IMAGE_REF"
+  # Compose takes a variable from the environment before the --env-file.
+  ( export PORTAL_VERSION="$TARGET_VERSION"; compose pull )
 fi
-# The new image is on this host from here on, so the pin stays even if the restart fails.
-[ -z "$ENV_BEFORE_PIN" ] || rm -f "$ENV_BEFORE_PIN"
+if [ -n "$TARBALL" ] || [ -z "$SIGNED_DIGEST" ]; then
+  # A loaded image carries no registry digest to compare.
+  echo "note: $IMAGE_REF was not checked against a signed release." >&2
+elif docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE_REF" \
+    | grep -qxF "${PORTAL_IMAGE}@${SIGNED_DIGEST}"; then
+  echo "image matches the signed release"
+else
+  # Off the tag, so no later `compose up` can start it. The installed version's tag goes back to the
+  # image its container runs, not to what the tag named before this pull: a run cut off between
+  # pull and check leaves an unchecked image there.
+  if [ -n "$CONTAINER_IMAGE" ] && [ "$TARGET_VERSION" = "$INSTALLED_VERSION" ]; then
+    docker tag "$CONTAINER_IMAGE" "$IMAGE_REF" || true
+  else
+    docker image rm "$IMAGE_REF" >/dev/null || true
+  fi
+  echo "the image at $IMAGE_REF is not the one we released; the portal was not changed. Contact support." >&2
+  exit 8
+fi
+
+# The pin stays even if the restart fails: the image is here, so asking again finishes the job.
+# Written beside portal.env and renamed over it, so a full disk never leaves half a file of
+# secrets; the copy comes first because it carries the mode and owner over.
+if [ -n "$NEW_VERSION" ]; then
+  if ! cp -p portal.env portal.env.new \
+      || ! chmod u+w portal.env.new \
+      || ! sed "s/^PORTAL_VERSION=.*/PORTAL_VERSION=$NEW_VERSION/" portal.env > portal.env.new \
+      || ! mv -f portal.env.new portal.env; then
+    rm -f portal.env.new || true
+    echo "could not write version $NEW_VERSION to portal.env, so the portal was not restarted and still runs $INSTALLED_VERSION." >&2
+    echo "  Check the free disk space and that this account may write in $PWD, then run the update again." >&2
+    exit 1
+  fi
+fi
+PORTAL_VERSION="$TARGET_VERSION"
 echo "== restart"
 compose up -d
 
 echo "== health"
 wait_for_health || exit 1
-echo "portal ${PORTAL_VERSION} is up"
+# What answered is not proof of what was asked for; compose can leave the old container in place.
+if ! docker inspect --type container --format '{{.Config.Image}}' "$PORTAL_CONTAINER" >/dev/null; then
+  echo "something answers on the portal's port, but docker did not say which version runs; see: $COMPOSE_CMD ps" >&2
+  exit 1
+fi
+RUNNING_VERSION=$(container_version)
+if [ -n "$RUNNING_VERSION" ] && [ "$RUNNING_VERSION" != "$TARGET_VERSION" ]; then
+  echo "the portal answers but still runs $RUNNING_VERSION, not $TARGET_VERSION; see: $COMPOSE_CMD ps" >&2
+  exit 1
+fi
+echo "portal ${RUNNING_VERSION:-$PORTAL_VERSION} is up"
 
 install_update_watcher

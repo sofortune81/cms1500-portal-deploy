@@ -82,7 +82,7 @@ compose_plugin_dir() {
 # as the compose healthcheck -- so the host needs no curl or wget. 30 tries, 2s apart.
 wait_for_health() {
   health_try=0
-  until compose exec -T portal python -c \
+  until compose exec -T portal python -P -c \
       "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')" \
       >/dev/null 2>&1; do
     health_try=$((health_try+1))
@@ -307,11 +307,12 @@ echo "== configure"
 # --user: the configurator writes portal.env and data/portal.lic through the bind mount.
 # Without it the container runs as root and those files land root-owned on the host.
 # The image sets PYTHONPATH=/app, so -m resolves from WORKDIR /data; it has a CMD and no
-# ENTRYPOINT, so --entrypoint python replaces the whole command.
+# ENTRYPOINT, so --entrypoint python replaces the whole command. -P, here and on every other python
+# call into the image: never import from /data, which the portal can write.
 CONFIGURE_STATUS=0
 # shellcheck disable=SC2086  # TTY_FLAGS is a deliberate one-or-two-flag word split
 docker run --rm $TTY_FLAGS --user "$(id -u):$(id -g)" -v "$PWD:/work" --entrypoint python \
-  "${IMAGE}:${VERSION}" -m dev_tools.install_configurator --version "$VERSION" --host-os linux "$@" \
+  "${IMAGE}:${VERSION}" -P -m dev_tools.install_configurator --version "$VERSION" --host-os linux "$@" \
   || CONFIGURE_STATUS=$?
 if [ "$CONFIGURE_STATUS" -ne 0 ]; then
   # 2 invalid input, 3 already installed, 4 licence terms declined. Nothing was written and
@@ -396,10 +397,10 @@ ADMIN_DB="/data/runtime/review_portal/review_portal.db"
 admin_retry_hint() {
   echo "The portal is installed and running, but it has no administrator and install.sh will" >&2
   echo "now refuse to re-run. Create the first administrator with:" >&2
-  echo "  $COMPOSE_CMD exec -T portal python -m dev_tools.portal_user_admin \\" >&2
+  echo "  $COMPOSE_CMD exec -T portal python -P -m dev_tools.portal_user_admin \\" >&2
   echo "    --db $ADMIN_DB create <sign-in-id> '<display name>' --role admin" >&2
   if [ "$AUTH_MODE" = "entra" ]; then
-    echo "  $COMPOSE_CMD exec -T portal python -m dev_tools.portal_user_admin \\" >&2
+    echo "  $COMPOSE_CMD exec -T portal python -P -m dev_tools.portal_user_admin \\" >&2
     echo "    --db $ADMIN_DB set-upn <sign-in-id> <user@domain>" >&2
     echo "  Both are needed in entra mode: the second binds the account to the Microsoft" >&2
     echo "  address, so signing in lands on it instead of creating a new inactive account." >&2
@@ -431,7 +432,7 @@ NO_ACTIVATION=
 [ "$AUTH_MODE" = "entra" ] && NO_ACTIVATION=--no-activation
 ADMIN_STATUS=0
 # $NO_ACTIVATION stays unquoted: it is empty or the one fixed flag, never user input.
-compose exec -T portal python -m dev_tools.portal_user_admin \
+compose exec -T portal python -P -m dev_tools.portal_user_admin \
   --db "$ADMIN_DB" create "$ADMIN_ID" "$ADMIN_NAME" --role admin $NO_ACTIVATION \
   || ADMIN_STATUS=$?
 if [ "$ADMIN_STATUS" -ne 0 ]; then
@@ -442,13 +443,13 @@ fi
 
 if [ "$AUTH_MODE" = "entra" ]; then
   UPN_STATUS=0
-  compose exec -T portal python -m dev_tools.portal_user_admin \
+  compose exec -T portal python -P -m dev_tools.portal_user_admin \
     --db "$ADMIN_DB" set-upn "$ADMIN_ID" "$ADMIN_UPN" \
     || UPN_STATUS=$?
   if [ "$UPN_STATUS" -ne 0 ]; then
     echo "the administrator account was created but could not be bound to $ADMIN_UPN (exit $UPN_STATUS)." >&2
     echo "  Retry just the binding:" >&2
-    echo "  $COMPOSE_CMD exec -T portal python -m dev_tools.portal_user_admin \\" >&2
+    echo "  $COMPOSE_CMD exec -T portal python -P -m dev_tools.portal_user_admin \\" >&2
     echo "    --db $ADMIN_DB set-upn $ADMIN_ID $ADMIN_UPN" >&2
     exit "$UPN_STATUS"
   fi

@@ -12,7 +12,7 @@
 # request.txt is written from inside the container, so it is treated as hostile: VERSION is
 # read by line prefix (never dot-sourced or evaluated), charset-checked with the same pattern
 # update.ps1 applies, and handed to update.ps1 as one argument. The image name comes from
-# portal.env, so a request can only pick a version of the configured image.
+# portal.env, and update.ps1 -RefuseOlder refuses a version older than the installed one.
 #
 # REQUEST_ID (16-64 lowercase hex; absent from an older portal's request) is copied into every
 # status.txt this tick writes for the request. The portal treats a request whose id status.txt
@@ -349,7 +349,7 @@ try {
       # as UTF-8 (5.1's >> would write UTF-16). Nothing may run between the call and reading
       # $LASTEXITCODE.
       $ErrorActionPreference = 'Continue'
-      & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $updateScript -Version $version 2>&1 | ForEach-Object { Add-LogLine ("$_") }
+      & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $updateScript -Version $version -RefuseOlder 2>&1 | ForEach-Object { Add-LogLine ("$_") }
       $exitCode = $LASTEXITCODE
       $ErrorActionPreference = 'Stop'
 

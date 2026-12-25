@@ -10,7 +10,7 @@
 # request.txt is written from inside the container, so it is treated as hostile: VERSION is
 # read by line prefix (never sourced or evaluated), charset-checked with the same pattern
 # update.sh applies, and handed to update.sh as one quoted argument. The image name comes
-# from portal.env, so a request can only pick a version of the configured image.
+# from portal.env, and update.sh --refuse-older refuses a version older than the installed one.
 #
 # REQUEST_ID (16-64 lowercase hex; absent from an older portal's request) is copied into every
 # status.txt this tick writes for the request. The portal treats a request whose id status.txt
@@ -59,7 +59,8 @@ LOCK_PID="$LOCK_DIR/pid"
 #: one and record the update's real result rather than the interrupted code.
 CHILD_PID="$LOCK_DIR/child.pid"
 CHILD_EXIT="$LOCK_DIR/child.exit"
-#: Written just before the fork: a watcher killed before child.pid lands may have an update running.
+#: Written just before the fork. The child writes child.pid itself before it starts update.sh, so
+#: this file alone means a child that has not started one yet.
 CHILD_STARTING="$LOCK_DIR/child.starting"
 #: A lock is stale when the watcher PID it records is gone. With no readable PID (a tick
 #: killed between mkdir and the PID write) it is stale past this age instead.
@@ -231,7 +232,8 @@ pid_is_watcher() {
 lock_holder_alive() {
   pid_is_watcher "$lock_pid" && return 0
   if ! is_plain_file "$CHILD_PID"; then
-    # Killed between fork and PID write: held, unless finished, until the PID-less age limit.
+    # Killed between fork and PID write: the child is about to write its PID, or died before
+    # update.sh started. Held, unless finished, until the PID-less age limit.
     [ -e "$CHILD_STARTING" ] && [ ! -e "$CHILD_EXIT" ] && ! lock_older_than "$STALE_LOCK_MINUTES"
     return
   fi
@@ -390,10 +392,24 @@ release_request
 # in the lock keeps later ticks out while it runs (lock_holder_alive), and the exit code it
 # writes into the lock gives the tick that reclaims the lock the update's real result. The cd
 # is in an inner subshell so the child.exit write still lands in data/update.
+# The child records its own PID, and starts update.sh only once that write has landed. Written by
+# this script instead, a SIGKILL between the fork and the write would leave an update running
+# with no PID to find it by, and the lock would be reclaimed at the PID-less age limit.
+# $$ is this script's PID even inside the child, so the child asks a process it starts for its
+# parent's: exec makes that sh the child's direct child.
+run_update() {
+  child_self=$(exec sh -c 'echo "$PPID"')
+  if [ -n "$child_self" ] && printf '%s\n' "$child_self" | write_atomic "$CHILD_PID"; then
+    ( cd "$BUNDLE_DIR" && exec sh ./update.sh "$VERSION" --refuse-older )
+  else
+    echo "could not record the update's process id; the update was not started." >&2
+    false
+  fi
+  printf '%s\n' "$?" | write_atomic "$CHILD_EXIT"
+}
 : | write_atomic "$CHILD_STARTING"
-( ( cd "$BUNDLE_DIR" && exec sh ./update.sh "$VERSION" ); printf '%s\n' "$?" | write_atomic "$CHILD_EXIT" ) >&3 2>&1 &
+( run_update ) >&3 2>&1 &
 CHILD=$!
-printf '%s\n' "$CHILD" | write_atomic "$CHILD_PID"
 wait "$CHILD"
 EXIT_CODE=$(child_exit_code)
 [ -n "$EXIT_CODE" ] || EXIT_CODE=$INTERRUPTED_EXIT_CODE

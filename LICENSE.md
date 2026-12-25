@@ -1,6 +1,6 @@
 # CMS-1500 Review Portal — Licence Terms
 
-Version 1.0 — 18 September 2026
+Version 1.1 — 26 December 2026
 
 Copyright © Ko Chuan Kelvin Su. All rights reserved.
 
@@ -47,8 +47,11 @@ accounts. The Software enforces these.
   dated after it will not start; releases you already have keep working for the licence period.
 - **Check-in.** About once a day the Software contacts Licensor's licence server and sends only
   the licence identifier, a random installation identifier, the Software version, the version of
-  these terms that was accepted, and a timestamp. It never sends patient information, claim data
-  or user details. The Software keeps working if the server cannot be reached.
+  these terms that was accepted, a timestamp, and, if you entered any and the Software does not
+  send email through your own mail server, the email addresses in the update notification list.
+  Licensor uses those addresses only to email you about releases of the Software. Leave the list
+  blank to send none. The check-in never sends patient information, claim data or any other user
+  details. The Software keeps working if the server cannot be reached.
 - **Revocation.** Licensor may revoke a licence file only if you materially breach these terms.
 - **Renewal.** A licence continues only through a renewed licence file, issued on Licensor's
   terms current at the time of renewal. Installing a renewed licence file accepts those terms.
